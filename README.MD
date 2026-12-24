@@ -29,21 +29,41 @@ g++ -Wall -std=c++20 -flto=auto -static-libstdc++ -static-libgcc --static -Wl,-B
 ```
 
 
-## zig 版本
+## Zig 版本
 
+已用 Zig 0.17.1 验证。从项目根目录构建并测试本机程序和两个 Linux 静态可执行文件。
+
+```sh
+cd zig
+mkdir -p bin/release
+zig test main.zig -lc
+zig build-exe main.zig -O ReleaseFast -lc -fstrip -femit-bin=bin/release/nginx_log
+zig build-exe main.zig -O ReleaseFast -target x86_64-linux-musl -lc -fstrip -femit-bin=bin/release/nginx_log_linux_x86_64
+zig build-exe main.zig -O ReleaseFast -target aarch64-linux-musl -lc -fstrip -femit-bin=bin/release/nginx_log_linux_aarch64
 ```
-# 本机编译 (macOS / Linux)
-zig build-exe main.zig -O ReleaseFast -fstrip
 
-# 静态交叉编译 Linux 二进制 (musl 静态链接, 部署无运行时依赖)
-zig build-exe main.zig -O ReleaseFast -target x86_64-linux-musl -lc -fstrip -femit-bin=bin/nginx_log_linux_x86_64
-zig build-exe main.zig -O ReleaseFast -target aarch64-linux-musl -lc -fstrip -femit-bin=bin/nginx_log_linux_aarch64
+三种输入方式均读取明文日志，压缩文件由外部工具解压。
+
+```sh
+bin/release/nginx_log access.log
+bin/release/nginx_log < access.log
+gzip -dc access.log*.gz | bin/release/nginx_log
 ```
 
-超 1G 的日志走 512MB 窗口 mmap, 每解析完一个窗口立即 munmap 归还物理页, 内存占用恒定, 6G+ 文件也不会 OOM; 解析当前窗口前异步预读下一窗口, 磁盘 I/O 与解析重叠
+普通文件和从头重定向的文件使用 mmap。大于 1 GiB 的文件按 512 MiB 窗口处理，按行对齐，每个窗口完成后解除映射。管道使用两个 32 MiB 缓冲区交替读取和解析，超长行按需扩容。统计表和保存的键占用的内存随不同字段值的数量增加。
 
-支持 `./main access.log` 与 `zcat access.log*.gz | ./main` 两种用法, stdin 会转存到磁盘临时文件再按窗口映射, 不占内存
+线程按完整日志行分工。每个请求的访问次数和发送字节数一起累计，再按哈希分片合并，分别计算两个排行榜。相同数值的排序不固定，第 100 名并列时入选的键也可能不同。
 
+### 对比测试
+
+在 `zig` 目录中运行，前两个参数分别是旧版和新版程序。需要 Python 3，支持明文和 gzip 文件。脚本先比对汇总、各名次的数值和错误行，再交替执行两个版本，报告耗时中位数。逐行比对时允许同值项换序，只有与第 100 名同值的项可以更换键。解压只执行一次，不计入分析耗时。
+
+```sh
+python3 bench.py ./main bin/release/nginx_log access.log.gz --rounds 15
+python3 bench.py ./main bin/release/nginx_log access.log.gz --rounds 15 --stdin
+```
+
+## 日志格式
 
 分析格式为nginx默认配置格式
 ```

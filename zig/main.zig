@@ -1,17 +1,6 @@
-// nginx 日志统计分析 - Zig 版本
-// 设计要点:
-//  1. 输入统一 mmap: 无论文件多大(6G+)都只占虚拟地址空间, 物理页按需
-//     缺页、用完即被内核回收, 不会 OOM; stdin 先转存匿名临时文件再映射
-//  2. 按行零拷贝解析 (字段均为指向映射区的切片)
-//  3. 自研开放寻址哈希表; 窗口模式下新 key 复制进分块 arena, 保证映射解除后不悬空
-//  4. FNV1A-Pippip 哈希 (与 C 版同算法)
-//  5. 请求表融合"次数 + 发送字节"(Slot.value2), 省掉一张 46 万键的大表和每行一次探测,
-//     并避免同一请求 key 被重复 intern
-//  6. 超 1G 走窗口模式: 每窗口 512MB, 解析完立即 munmap 归还物理页;
-//     解析当前窗口前用 posix_fadvise/F_RDADVISE 异步预读下一窗口, 让磁盘 I/O 与解析重叠
-//  7. 多线程并行解析 + 并行合并各字段表
-//  8. top-100 采用小顶堆选择, 而非全量排序
-//  兼容 macOS / Linux
+// nginx main 格式日志统计, 支持 macOS / Linux。
+// 线程各自解析完整的行, 缓存常见字段。请求按哈希分片汇总次数和流量。
+// 整文件模式保留 mmap 切片, 复用输入缓冲区前只复制不同的键。
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -35,34 +24,19 @@ inline fn sysWrite(fd: c_int, buf: []const u8) void {
     }
 }
 
-// ==================== FNV1A-Pippip 哈希 ====================
+// ==================== 键的哈希与比较 ====================
 
 inline fn readU64(p: [*]const u8) u64 {
     return std.mem.readInt(u64, @as(*const [8]u8, @ptrCast(p)), .little);
 }
 
-fn hashKey(s: []const u8) u32 {
-    const len = s.len;
-    if (len == 0) return 0;
-    const p = s.ptr;
-    const PRIME: u32 = 591798841;
-    var h64: u64 = 14695981039346656037;
-    if (len > 8) {
-        const cycles = ((len - 1) >> 4) + 1;
-        const ndhead = len - (cycles << 3);
-        var i: usize = 0;
-        while (i < cycles) : (i += 1) {
-            h64 = (h64 ^ readU64(p + 8 * i)) *% PRIME;
-            h64 = (h64 ^ readU64(p + 8 * i + ndhead)) *% PRIME;
-        }
-    } else {
-        const sh: u6 = @intCast((8 - len) << 3);
-        const raw = readU64(p);
-        const padded = (raw << sh) >> sh;
-        h64 = (h64 ^ padded) *% PRIME;
+inline fn hashKey(s: []const u8) u32 {
+    if (s.len >= 8 and s.len <= 16) {
+        const a = readU64(s.ptr);
+        const b = readU64(s.ptr + s.len - 8);
+        return @truncate(((a *% 0xa0761d6478bd642f) ^ (b *% 0xe7037ed1a0b428db)) >> 32);
     }
-    const h32: u32 = @truncate(h64 ^ (h64 >> 32));
-    return h32 ^ (h32 >> 16);
+    return @truncate(@call(.always_inline, std.hash.Wyhash.hash, .{ 0, s }));
 }
 
 // ==================== 哈希表 ====================
@@ -70,148 +44,135 @@ fn hashKey(s: []const u8) u32 {
 const Slot = struct {
     key_ptr: ?[*]const u8 = null,
     hcode: u32 = 0,
-    key_len: u32 = 0, // 单行最长 MAXLINE(16MB), u32 足够; 槽位保持 32 字节
+    key_len: u32 = 0,
     value: u64 = 0,
-    value2: u64 = 0, // 仅 HTTP请求表使用: 同一请求的发送字节数 (原独立流量表)
+    value2: u64 = 0, // 请求的累计发送字节
 };
 
 inline fn slotKey(s: Slot) []const u8 {
     return s.key_ptr.?[0..s.key_len];
 }
 
+// 短字段常见于 IP、日期等。首尾两次读取即可比较 8..16 字节。
+inline fn equal(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    if (b.len >= 8 and b.len <= 16) {
+        return ((readU64(a.ptr) ^ readU64(b.ptr)) |
+            (readU64(a.ptr + a.len - 8) ^ readU64(b.ptr + a.len - 8))) == 0;
+    }
+    if (b.len > 16 and b.len <= 32) {
+        const x = @as(Bytes, a[0..16].*) ^ @as(Bytes, b[0..16].*);
+        const y = @as(Bytes, a[a.len - 16 ..][0..16].*) ^ @as(Bytes, b[b.len - 16 ..][0..16].*);
+        return !@reduce(.Or, (x | y) != @as(Bytes, @splat(0)));
+    }
+    if (b.len > 32) {
+        var i: usize = 0;
+        const V = @Vector(32, u8);
+        while (i + 32 < a.len) : (i += 32) {
+            if (@reduce(.Or, @as(V, a[i..][0..32].*) != @as(V, b[i..][0..32].*))) return false;
+        }
+        const j = a.len - 32;
+        return !@reduce(.Or, @as(V, a[j..][0..32].*) != @as(V, b[j..][0..32].*));
+    }
+    return std.mem.eql(u8, a, b);
+}
+
 const Table = struct {
     arr: []Slot = &.{},
     count: usize = 0,
+    // 按位遍历非空槽, 扩容、合并、排名都不必逐槽判断。
+    used: []u64 = &.{},
 
-    fn init(cap_pow2: usize) Table {
-        return .{ .arr = allocSlots(cap_pow2), .count = 0 };
+    fn zeroSlots(cap: usize) []Slot {
+        const raw = std.c.calloc(cap, @sizeOf(Slot)) orelse @panic("out of memory");
+        return @as([*]Slot, @ptrCast(@alignCast(raw)))[0..cap];
     }
 
-    fn enlargeTo(self: *Table, newcap: usize) void {
-        const newArr = allocSlots(newcap);
-        const m = newcap - 1;
-        for (self.arr) |s| {
-            if (s.key_ptr == null) continue;
-            var j = s.hcode & m;
-            while (newArr[j].key_ptr != null) j = (j + 1) & m;
-            newArr[j] = s;
-        }
+    fn init(cap: usize) Table {
+        const bits = ca.alloc(u64, cap / 64) catch @panic("out of memory");
+        @memset(bits, 0);
+        return .{ .arr = zeroSlots(cap), .used = bits };
+    }
+
+    fn deinit(self: *Table) void {
         ca.free(self.arr);
-        self.arr = newArr;
+        ca.free(self.used);
+        self.* = .{};
     }
 
-    fn enlarge(self: *Table) void {
-        self.enlargeTo(self.arr.len * 2);
+    const Iterator = struct {
+        table: *const Table,
+        word: usize = 0,
+        bits: u64 = 0,
+
+        inline fn next(it: *Iterator) ?*const Slot {
+            while (it.bits == 0) {
+                if (it.word == it.table.used.len) return null;
+                it.bits = it.table.used[it.word];
+                it.word += 1;
+            }
+            const i = (it.word - 1) * 64 + @ctz(it.bits);
+            it.bits &= it.bits - 1;
+            return &it.table.arr[i];
+        }
+    };
+
+    fn iterator(self: *const Table) Iterator {
+        return .{ .table = self };
     }
 
-    // 保证可容纳 need 个成员
     fn ensureCap(self: *Table, need: usize) void {
-        var cap = self.arr.len;
-        while (cap * 2 < need * 3) cap *= 2;
-        if (cap > self.arr.len) self.enlargeTo(cap);
-    }
-
-    inline fn keyMatch(s: Slot, key: []const u8, hc: u32) bool {
-        return s.hcode == hc and @as(usize, s.key_len) == key.len and
-            std.mem.eql(u8, s.key_ptr.?[0..s.key_len], key);
-    }
-
-    // 返回该 key 最终所在的槽位索引 (供 last-slot 快路径缓存复用)
-    fn incrH(self: *Table, key: []const u8, hc: u32, n: u64) usize {
-        if (self.arr.len * 2 < (self.count + 1) * 3) self.enlarge();
-        const m = self.arr.len - 1;
-        var h = hc & m;
-        while (self.arr[h].key_ptr != null) {
-            if (keyMatch(self.arr[h], key, hc)) {
-                self.arr[h].value += n;
-                return h;
-            }
-            h = (h + 1) & m;
+        if (need == 0) return;
+        var cap = @max(self.arr.len, 64);
+        while (cap * 4 < need * 5) cap *= 2;
+        if (cap == self.arr.len) return;
+        var dst = Table.init(cap);
+        var it = self.iterator();
+        while (it.next()) |s| {
+            var h = s.hcode & (cap - 1);
+            while (dst.arr[h].key_ptr != null) h = (h + 1) & (cap - 1);
+            dst.add(h, s.*);
         }
-        self.arr[h] = .{ .key_ptr = key.ptr, .key_len = @intCast(key.len), .hcode = hc, .value = n };
-        self.count += 1;
-        return h;
+        self.deinit();
+        self.* = dst;
     }
 
-    inline fn incr(self: *Table, key: []const u8, n: u64) void {
-        self.incrH(key, hashKey(key), n);
-    }
-
-    // 同 incrH, 但新键的 key 复制到持久化 arena (缓冲区会被复用/解除映射的场景)
-    fn incrHInterned(self: *Table, arena: *KeyArena, key: []const u8, hc: u32, n: u64) usize {
-        if (self.arr.len * 2 < (self.count + 1) * 3) self.enlarge();
-        const m = self.arr.len - 1;
-        var h = hc & m;
-        while (self.arr[h].key_ptr != null) {
-            if (Table.keyMatch(self.arr[h], key, hc)) {
-                self.arr[h].value += n;
-                return h;
-            }
-            h = (h + 1) & m;
-        }
-        self.arr[h] = .{ .key_ptr = arena.intern(key), .key_len = @intCast(key.len), .hcode = hc, .value = n };
-        self.count += 1;
-        return h;
-    }
-
-    // 融合插入 (整文件模式): 同一请求行同时累计 次数(value) 与 发送字节(value2)
-    fn incrH2(self: *Table, key: []const u8, hc: u32, n1: u64, n2: u64) void {
-        if (self.arr.len * 2 < (self.count + 1) * 3) self.enlarge();
-        const m = self.arr.len - 1;
-        var h = hc & m;
-        while (self.arr[h].key_ptr != null) {
-            if (keyMatch(self.arr[h], key, hc)) {
-                self.arr[h].value += n1;
-                self.arr[h].value2 += n2;
-                return;
-            }
-            h = (h + 1) & m;
-        }
-        self.arr[h] = .{ .key_ptr = key.ptr, .key_len = @intCast(key.len), .hcode = hc, .value = n1, .value2 = n2 };
+    inline fn add(self: *Table, i: usize, slot: Slot) void {
+        self.arr[i] = slot;
+        self.used[i / 64] |= @as(u64, 1) << @truncate(i);
         self.count += 1;
     }
 
-    // 融合插入 (窗口模式, key 需 intern)
-    fn incrH2Interned(self: *Table, arena: *KeyArena, key: []const u8, hc: u32, n1: u64, n2: u64) void {
-        if (self.arr.len * 2 < (self.count + 1) * 3) self.enlarge();
-        const m = self.arr.len - 1;
-        var h = hc & m;
-        while (self.arr[h].key_ptr != null) {
-            if (Table.keyMatch(self.arr[h], key, hc)) {
-                self.arr[h].value += n1;
-                self.arr[h].value2 += n2;
-                return;
+    // 仅在新建槽位且输入即将被回收时复制键。
+    inline fn insert(self: *Table, key: []const u8, hc: u32, n: u64, bytes: u64, arena: ?*KeyArena) *Slot {
+        const mask = self.arr.len - 1;
+        var h = hc & mask;
+        while (self.arr[h].key_ptr != null) : (h = (h + 1) & mask) {
+            const s = &self.arr[h];
+            if (s.hcode == hc and equal(slotKey(s.*), key)) {
+                s.value += n;
+                s.value2 += bytes;
+                return s;
             }
-            h = (h + 1) & m;
         }
-        self.arr[h] = .{ .key_ptr = arena.intern(key), .key_len = @intCast(key.len), .hcode = hc, .value = n1, .value2 = n2 };
-        self.count += 1;
+        self.add(h, .{
+            .key_ptr = if (arena) |a| a.intern(key) else key.ptr,
+            .key_len = @intCast(key.len),
+            .hcode = hc,
+            .value = n,
+            .value2 = bytes,
+        });
+        return &self.arr[h];
     }
 
-    // 合并: 将一个已有的 slot 插入 (复用其 hcode)
-    fn insertSlot(self: *Table, s: Slot) void {
-        const key = slotKey(s);
-        const m = self.arr.len - 1;
-        var h = s.hcode & m;
-        while (self.arr[h].key_ptr != null) {
-            if (keyMatch(self.arr[h], key, s.hcode)) {
-                self.arr[h].value += s.value;
-                self.arr[h].value2 += s.value2;
-                return;
-            }
-            h = (h + 1) & m;
+    inline fn put(self: *Table, key: []const u8, hc: u32, arena: ?*KeyArena) *Slot {
+        if (self.arr.len * 4 < (self.count + 1) * 5) {
+            @branchHint(.unlikely);
+            self.ensureCap(self.count + 1);
         }
-        self.arr[h] = s;
-        self.count += 1;
+        return self.insert(key, hc, 1, 0, arena);
     }
 };
-
-// calloc: 大块走 mmap 时直接得到已清零页, 免去显式 memset 的全量触碰
-fn allocSlots(n: usize) []Slot {
-    const raw = std.c.calloc(n, @sizeOf(Slot)) orelse @panic("out of memory");
-    const p: [*]Slot = @ptrCast(@alignCast(raw));
-    return p[0..n];
-}
 
 // ==================== 数字格式化 ====================
 
@@ -273,7 +234,7 @@ fn parseDigits(s: []const u8) u64 {
     var v: u64 = 0;
     for (s) |c| {
         if (c < '0' or c > '9') break;
-        v = v * 10 + (c - '0');
+        v = v *% 10 +% (c - '0');
     }
     return v;
 }
@@ -310,135 +271,233 @@ fn parseLine(line: []const u8, f: *Fields) bool {
 const F_REMOTE_ADDR = 0;
 const F_REMOTE_USER = 1;
 const F_TIME_LOCAL = 2;
-const F_REQUEST = 3;
-const F_STATUS = 4;
-const F_REFERER = 5;
-const F_UA = 6;
-const F_XFF = 7;
-// 流量统计不再独立建表: 复用 F_REQUEST 的槽位 value2, 省一张 46 万键的大表 + 每行一次探测
-const NFIELDS = 8;
+const F_STATUS = 3;
+const F_REFERER = 4;
+const F_UA = 5;
+const F_XFF = 6;
+const NFIELDS = 7;
 
-const Span = struct { start: usize, end: usize };
+// 高频请求与流量共用一张表。按哈希高位分片, 合并时各片可由不同线程独立处理。
+const SHARD_BITS = 6;
+const SHARDS = 1 << SHARD_BITS;
+const NSTATUS = 1000;
+const NTABLES = NFIELDS + NSTATUS;
 
-// 上一行同一字段的命中槽位缓存
-// 日志里同一字段常常连续重复 (实测 time_local 95.5%, xff 92.2%, status 83.3%, referer 52.2%),
-// 命中时该槽位仍在 L1, 可直接累加: 省掉一次 hashKey + 一次哈希探测
-const LastHit = struct {
-    hcode: u32 = 0,
-    idx: u32 = 0,
-    len: u32 = 0,
+const Requests = struct {
+    // 每个哈希位置缓存一个完整键。碰撞时先写入对应分片, 合并时仍比较原始键。
+    cache: []Slot = &.{},
+    shards: [SHARDS]std.ArrayList(Slot) = @splat(.empty),
+
+    inline fn push(self: *Requests, slot: Slot) void {
+        self.shards[slot.hcode >> (32 - SHARD_BITS)].append(ca, slot) catch @panic("out of memory");
+    }
+
+    inline fn record(self: *Requests, key: []const u8, h: u32, bytes: u64) void {
+        const s = &self.cache[h & (self.cache.len - 1)];
+        if (s.key_ptr != null) {
+            if (s.hcode == h and equal(slotKey(s.*), key)) {
+                @branchHint(.likely);
+                s.value += 1;
+                s.value2 += bytes;
+                return;
+            }
+            self.push(s.*);
+        }
+        s.* = .{ .key_ptr = key.ptr, .hcode = h, .key_len = @intCast(key.len), .value = 1, .value2 = bytes };
+    }
+
+    fn flush(self: *Requests) void {
+        for (self.cache) |*s| if (s.key_ptr != null) {
+            self.push(s.*);
+            s.key_ptr = null;
+        };
+    }
 };
 
 const Workspace = struct {
-    tables: [NFIELDS]Table = undefined,
-    bad: [1000]?Table = .{null} ** 1000,
+    requests: Requests = .{},
+    tables: [NTABLES]Table = @splat(.{}),
+
     total_lines: u64 = 0,
     total_bytes: u64 = 0,
-    buf: []const u8 = &.{},
-    span: Span = .{ .start = 0, .end = 0 },
-    intern_mode: bool = false, // 窗口模式: key 必须复制到 arena (缓冲区会被复用/解除映射)
     arena: KeyArena = .{},
-    last: [NFIELDS]LastHit = [_]LastHit{.{}} ** NFIELDS,
+    // 上次命中的指针仅在本表扩容前有效, 本表每次插入都要同步更新。
+    last: [NFIELDS]?*Slot = @splat(null),
 
-    fn init(buf: []const u8, span: Span) Workspace {
-        var w: Workspace = .{ .buf = buf, .span = span };
-        for (&w.tables) |*t| t.* = Table.init(64);
-        return w;
-    }
+    // 常见占位符和 200 状态码按窗口累计, 窗口结束时再写入表。
+    defaults: [NFIELDS]u64 = @splat(0),
 
-    // 插入字段计数 (intern_mode 时把 key 复制到持久化 arena)
-    // 快路径: 与上一行同字段相同 → 直接累加缓存槽位, 跳过 hash 与探测
-    // (槽位在表扩容后可能失效, 故逐项校验 hcode/长度/字节; 全部相等即证明该槽就是本 key)
-    inline fn put(self: *Workspace, comptime fi: usize, key: []const u8, n: u64) void {
-        const t = &self.tables[fi];
-        const lh = &self.last[fi];
-        if (lh.len != 0 and @as(usize, lh.len) == key.len) {
-            const arr = t.arr;
-            if (lh.idx < arr.len) {
-                const s = &arr[lh.idx];
-                if (s.key_ptr != null and s.hcode == lh.hcode and
-                    @as(usize, s.key_len) == key.len and
-                    std.mem.eql(u8, s.key_ptr.?[0..s.key_len], key))
-                {
-                    s.value += n;
-                    return;
-                }
+    inline fn put(self: *Workspace, comptime fi: usize, key: []const u8, arena: ?*KeyArena) void {
+        if (self.last[fi]) |s| {
+            if (equal(slotKey(s.*), key)) {
+                @branchHint(.likely);
+                s.value += 1;
+                return;
             }
         }
-        const hc = hashKey(key);
-        const idx = if (self.intern_mode)
-            t.incrHInterned(&self.arena, key, hc, n)
-        else
-            t.incrH(key, hc, n);
-        lh.hcode = hc;
-        lh.len = @intCast(key.len);
-        lh.idx = @intCast(idx);
+        self.last[fi] = self.tables[fi].put(key, hashKey(key), arena);
     }
 
-    // 请求表融合插入: 一次探测同时累计 次数(value) 与 发送字节(value2)
-    inline fn putRequest(self: *Workspace, key: []const u8, hc: u32, bb: u64) void {
-        if (self.intern_mode) {
-            self.tables[F_REQUEST].incrH2Interned(&self.arena, key, hc, 1, bb);
+    inline fn countDefault(self: *Workspace, comptime fi: usize, key: []const u8, arena: ?*KeyArena) void {
+        if (key.len == 1 and key[0] == '-') {
+            self.defaults[fi] += 1;
         } else {
-            self.tables[F_REQUEST].incrH2(key, hc, 1, bb);
+            self.put(fi, key, arena);
         }
     }
 
-    // 非 200 状态码: 单独按状态码建表
-    inline fn putBad(self: *Workspace, code: usize, key: []const u8, hc: u32) void {
-        if (self.bad[code] == null) self.bad[code] = Table.init(1024);
-        if (self.intern_mode) {
-            _ = self.bad[code].?.incrHInterned(&self.arena, key, hc, 1);
+    fn flushDefaults(self: *Workspace) void {
+        for (&self.defaults, 0..) |*count, i| {
+            if (count.* == 0) continue;
+            const key: []const u8 = if (i == F_STATUS) "200" else "-";
+            self.tables[i].put(key, hashKey(key), null).value += count.* - 1;
+            self.last[i] = null;
+            count.* = 0;
+        }
+    }
+
+    inline fn record(self: *Workspace, f: *const Fields, arena: ?*KeyArena) void {
+        const h = hashKey(f.request_line);
+        @prefetch(&self.requests.cache[h & (self.requests.cache.len - 1)], .{ .rw = .write, .locality = 3, .cache = .data });
+        self.total_lines += 1;
+        self.total_bytes += f.body_bytes;
+        self.put(F_REMOTE_ADDR, f.remote_addr, arena);
+        self.countDefault(F_REMOTE_USER, f.remote_user, arena);
+        self.put(F_TIME_LOCAL, f.time_local, arena);
+        self.countDefault(F_REFERER, f.referer, arena);
+        self.put(F_UA, f.ua, arena);
+        self.countDefault(F_XFF, f.xff, arena);
+
+        self.requests.record(f.request_line, h, f.body_bytes);
+        if (std.mem.eql(u8, f.status_code, "200")) {
+            @branchHint(.likely);
+            self.defaults[F_STATUS] += 1;
         } else {
-            _ = self.bad[code].?.incrH(key, hc, 1);
+            self.put(F_STATUS, f.status_code, arena);
+            const code = parseDigits(f.status_code);
+            _ = self.tables[NFIELDS + code].put(f.request_line, h, arena);
         }
     }
 };
 
-fn tableAt(w: *Workspace, kind: u8, idx: u32) ?*Table {
-    if (kind == 0) return &w.tables[idx];
-    if (w.bad[idx]) |*t| return t;
-    return null;
+const Bytes = @Vector(16, u8);
+
+// ARM NEON 可以用一次窄化移位把 16 个比较结果压成 64 位, 每字节对应 4 位。
+inline fn firstMatch(m: @Vector(16, bool)) usize {
+    if (builtin.cpu.arch == .aarch64) {
+        const bytes = @select(u8, m, @as(Bytes, @splat(255)), @as(Bytes, @splat(0)));
+        const halves: @Vector(8, u16) = @bitCast(bytes);
+        const packed_bits: @Vector(8, u8) = @truncate(halves >> @splat(4));
+        return @ctz(@as(u64, @bitCast(packed_bits))) / 4;
+    }
+    return @ctz(@as(u16, @bitCast(m)));
 }
 
-fn processSpan(w: *Workspace) void {
-    const buf = w.buf;
-    var i = w.span.start;
-    const end = w.span.end;
-    var f: Fields = undefined;
-    while (i < end) {
-        const j = std.mem.findScalarPos(u8, buf, i, '\n') orelse end;
-        const line = buf[i..j];
-        i = j + 1;
-        if (parseLine(line, &f)) {
-            w.total_lines += 1;
-            const bb = f.body_bytes;
-            w.total_bytes += bb;
-            w.put(F_REMOTE_ADDR, f.remote_addr, 1);
-            w.put(F_REMOTE_USER, f.remote_user, 1);
-            w.put(F_TIME_LOCAL, f.time_local, 1);
-            const rhc = hashKey(f.request_line);
-            w.putRequest(f.request_line, rhc, bb);
-            w.put(F_STATUS, f.status_code, 1);
-            w.put(F_REFERER, f.referer, 1);
-            w.put(F_UA, f.ua, 1);
-            w.put(F_XFF, f.xff, 1);
-            if (f.status_code[0] != '2' or f.status_code[1] != '0' or
-                f.status_code[2] != '0')
-            {
-                const code = parseDigits(f.status_code);
-                if (code < 1000) w.putBad(code, f.request_line, rhc);
-            }
-        } else {
-            sysWrite(STDERR, line);
-            sysWrite(STDERR, "\n");
+inline fn findEnd(buf: []const u8, start: usize, comptime quote: bool) usize {
+    const nl: Bytes = @splat('\n');
+    const dq: Bytes = @splat('"');
+    var i = start;
+    while (i + 64 <= buf.len) : (i += 64) {
+        var hits: [4]@Vector(16, bool) = undefined;
+        inline for (0..4) |k| {
+            const v: Bytes = buf[i + 16 * k ..][0..16].*;
+            hits[k] = if (quote) (v == dq) | (v == nl) else v == nl;
         }
+        if (builtin.cpu.arch == .aarch64) {
+            // 每个字节给出该位置最早匹配的块, 没有匹配返回哨兵值 64。
+            const offsets = std.simd.iota(u8, 16);
+            const miss: Bytes = @splat(64);
+            const second = @select(u8, hits[1], offsets + @as(Bytes, @splat(16)), miss);
+            const fourth = @select(u8, hits[3], offsets + @as(Bytes, @splat(48)), miss);
+            const x = @select(u8, hits[0], offsets, second);
+            const y = @select(u8, hits[2], offsets + @as(Bytes, @splat(32)), fourth);
+            const offset = @reduce(.Min, @min(x, y));
+            if (offset < 64) return i + offset;
+        } else {
+            var mask: u64 = 0;
+            inline for (0..4) |k| mask |= @as(u64, @as(u16, @bitCast(hits[k]))) << (k * 16);
+            if (mask != 0) return i + @ctz(mask);
+        }
+    }
+    while (i < buf.len) : (i += 1) {
+        if (buf[i] == '\n' or (quote and buf[i] == '"')) break;
+    }
+    return i;
+}
+
+// 常规 nginx main 日志。任一分隔符不符合时由通用解析器重新解析整行。
+inline fn parseCommon(line: []const u8, f: *Fields) ?usize {
+    if (line.len < 64) return null;
+    const ip = firstMatch(@as(Bytes, line[0..16].*) == @as(Bytes, @splat(' ')));
+    if (ip == 0 or ip == 16 or !std.mem.eql(u8, line[ip..][0..6], " - - [")) return null;
+    const date = ip + 6;
+    const end_date = date + 26;
+    if (!std.mem.eql(u8, line[end_date..][0..3], "] \"")) return null;
+    const date_bytes = @as(Bytes, line[date..][0..16].*);
+    const more = @as(Bytes, line[date + 10 ..][0..16].*);
+    const close: Bytes = @splat(']');
+    if (@reduce(.Or, (date_bytes == close) | (more == close))) return null;
+    const nl: Bytes = @splat('\n');
+    const first: Bytes = line[0..16].*;
+    const second: Bytes = line[16..32].*;
+    if (@reduce(.Or, (first == nl) | (second == nl) | (more == nl))) return null;
+    f.remote_addr = line[0..ip];
+    f.remote_user = line[ip + 3 ..][0..1];
+    f.time_local = line[date..end_date];
+    const req = end_date + 3;
+    const end_req = findEnd(line, req, true);
+    if (end_req + 16 > line.len or line[end_req] != '"' or line[end_req + 1] != ' ' or line[end_req + 5] != ' ') return null;
+    f.request_line = line[req..end_req];
+    f.status_code = line[end_req + 2 ..][0..3];
+    inline for (0..3) |k| if (f.status_code[k] -% '0' > 9) return null;
+    var i = end_req + 6;
+    var n: u64 = 0;
+    while (i < line.len) : (i += 1) {
+        const digit = line[i] -% '0';
+        if (digit > 9) break;
+        n = n *% 10 +% digit;
+    }
+    if (i == end_req + 6 or i + 2 > line.len or line[i] != ' ' or line[i + 1] != '"') return null;
+    f.body_bytes = n;
+    i += 2;
+    const end_ref = if (i + 2 <= line.len and std.mem.eql(u8, line[i..][0..2], "-\"")) i + 1 else findEnd(line, i, true);
+    if (end_ref + 3 > line.len or !std.mem.eql(u8, line[end_ref..][0..3], "\" \"")) return null;
+    f.referer = line[i..end_ref];
+    i = end_ref + 3;
+    const end_ua = findEnd(line, i, true);
+    if (end_ua + 3 > line.len or !std.mem.eql(u8, line[end_ua..][0..3], "\" \"")) return null;
+    f.ua = line[i..end_ua];
+    i = end_ua + 3;
+    const end_xff = if (i + 2 <= line.len and std.mem.eql(u8, line[i..][0..2], "-\"")) i + 1 else findEnd(line, i, true);
+    if (end_xff == line.len or line[end_xff] != '"') return null;
+    f.xff = line[i..end_xff];
+    return findEnd(line, end_xff + 1, false);
+}
+
+fn processSpan(w: *Workspace, buf: []const u8, arena: ?*KeyArena) void {
+    var i: usize = 0;
+    var f: Fields = undefined;
+    while (i < buf.len) {
+        if (parseCommon(buf[i..], &f)) |n| {
+            @branchHint(.likely);
+            i += n + 1;
+        } else {
+            const j = findEnd(buf, i, false);
+            const line = buf[i..j];
+            i = j + 1;
+            if (!parseLine(line, &f)) {
+                sysWrite(STDERR, line);
+                sysWrite(STDERR, "\n");
+                continue;
+            }
+        }
+        w.record(&f, arena);
     }
 }
 
 // ==================== 输出 ====================
 
-const pad_spaces: [256]u8 = .{' '} ** 256;
+const pad_spaces: [256]u8 = @splat(' ');
 
 const Out = struct {
     buf: [32768]u8 = undefined,
@@ -506,6 +565,7 @@ const Out = struct {
         const e: i32 = if (exp == 0) -1074 else (@as(i32, @intCast(exp)) - 1023 - 52);
         const M: u128 = m * 100;
         if (e >= 0) return @intCast(M << @as(u7, @intCast(e)));
+        if (e <= -128) return 0;
         const shift: u7 = @intCast(-e);
         const q = M >> shift;
         const r = M & ((@as(u128, 1) << shift) - 1);
@@ -565,7 +625,7 @@ fn byteFormatToBuf(buf: *[64]u8, pos: *usize, v: u64) void {
         n /= 1024;
         u += 1;
     }
-    const N: u64 = round2f(n);
+    const N: u64 = Out.round2(n);
     {
         var tb: [20]u8 = undefined;
         const ln = u64ToBuf(N / 100, &tb);
@@ -585,23 +645,6 @@ fn byteFormatToBuf(buf: *[64]u8, pos: *usize, v: u64) void {
     pos.* += 1;
     buf.*[pos.*] = 'B';
     pos.* += 1;
-}
-
-fn round2f(d: f64) u64 {
-    const bits = @as(u64, @bitCast(d));
-    const exp = (bits >> 52) & 0x7FF;
-    const mant = bits & 0xFFFFFFFFFFFFF;
-    const m: u128 = if (exp == 0) mant else (mant | (@as(u64, 1) << 52));
-    const e: i32 = if (exp == 0) -1074 else (@as(i32, @intCast(exp)) - 1023 - 52);
-    const M: u128 = m * 100;
-    if (e >= 0) return @intCast(M << @as(u7, @intCast(e)));
-    const shift: u7 = @intCast(-e);
-    const q = M >> shift;
-    const r = M & ((@as(u128, 1) << shift) - 1);
-    const half = @as(u128, 1) << (shift - 1);
-    if (r > half) return @intCast(q + 1);
-    if (r == half) return @intCast(q + (q & 1));
-    return @intCast(q);
 }
 
 // ==================== top-K 选择 ====================
@@ -645,23 +688,64 @@ fn LessDesc(comptime field: []const u8) type {
     };
 }
 
-// 选出指定字段最大的 K 项并降序排序 (field 为 "value" 或 "value2")
-fn topK(comptime field: []const u8, t: *const Table, heap: *[K]Slot) usize {
-    var hs: usize = 0;
-    for (t.arr) |s| {
-        if (s.key_ptr == null) continue;
-        if (hs < K) {
-            heap[hs] = s;
-            hs += 1;
-            siftUp(field, heap, hs - 1);
-        } else if (@field(s, field) > @field(heap[0], field)) {
-            heap[0] = s;
-            siftDown(field, heap, hs, 0);
+// 每个请求只属于一个分片，因此全局前 K 项一定可以从各片的前 K 项中选出。
+const Ranking = struct {
+    heap: [K]Slot = undefined,
+    size: usize = 0,
+    count: usize = 0,
+
+    inline fn consider(self: *Ranking, comptime field: []const u8, s: Slot) void {
+        if (self.size < K) {
+            @branchHint(.unlikely);
+            self.heap[self.size] = s;
+            self.size += 1;
+            siftUp(field, &self.heap, self.size - 1);
+        } else if (@field(s, field) > @field(self.heap[0], field)) {
+            @branchHint(.unlikely);
+            self.heap[0] = s;
+            siftDown(field, &self.heap, self.size, 0);
         }
     }
-    if (hs > 1) std.sort.block(Slot, heap[0..hs], {}, LessDesc(field).less);
-    return hs;
-}
+
+    fn sorted(self: *Ranking, comptime field: []const u8) []const Slot {
+        const rows = self.heap[0..self.size];
+        std.sort.block(Slot, rows, {}, LessDesc(field).less);
+        return rows;
+    }
+
+    fn top(t: *const Table) Ranking {
+        var r = Ranking{ .count = t.count };
+        var it = t.iterator();
+        while (it.next()) |slot| r.consider("value", slot.*);
+        return r;
+    }
+};
+
+const RequestRanking = struct {
+    hits: Ranking = .{},
+    bytes: Ranking = .{},
+
+    fn collect(self: *RequestRanking, t: *const Table) void {
+        self.hits.count = t.count;
+        self.bytes.count = t.count;
+        var it = t.iterator();
+        while (it.next()) |s| {
+            self.hits.consider("value", s.*);
+            self.bytes.consider("value2", s.*);
+        }
+    }
+
+    fn combine(shards: []const RequestRanking) RequestRanking {
+        var r = RequestRanking{};
+        for (shards) |*shard| {
+            r.hits.count += shard.hits.count;
+            r.bytes.count += shard.bytes.count;
+            for (shard.hits.heap[0..shard.hits.size]) |s| r.hits.consider("value", s);
+            for (shard.bytes.heap[0..shard.bytes.size]) |s| r.bytes.consider("value2", s);
+        }
+        return r;
+    }
+};
 
 // ==================== 统计打印 ====================
 
@@ -707,15 +791,14 @@ fn writeFraction(buf: *[64]u8, pos: *usize, a: u64, b: u64) void {
     pos.* += lb;
 }
 
-fn printStat(out: *Out, name: []const u8, t: *const Table, denom: u64, w: Width) void {
+fn printStat(out: *Out, name: []const u8, ranking: Ranking, denom: u64, w: Width) void {
     out.write("\n\x1b[1;34m");
     out.write(name);
     out.write("\x1b[00m\n");
 
-    var heap: [K]Slot = undefined;
-    const cnt = topK("value", t, &heap);
+    var rows = ranking;
     var n: u64 = 0;
-    for (heap[0..cnt]) |s| {
+    for (rows.sorted("value")) |s| {
         out.field(slotKey(s), w.tw, w.tp);
         out.write(" ");
         out.numW(s.value, 6);
@@ -734,21 +817,20 @@ fn printStat(out: *Out, name: []const u8, t: *const Table, denom: u64, w: Width)
     out.write("项占比\n");
     out.field(tmp[0..pos], w.tw, w.tp);
     out.write(" ");
-    out.numW(t.count, 6);
+    out.numW(rows.count, 6);
     out.write(" ");
     out.pct(n, denom);
     out.write("%\n\n");
 }
 
-fn printSent(out: *Out, name: []const u8, t: *const Table, total_bytes: u64, w: Width) void {
+fn printSent(out: *Out, name: []const u8, ranking: Ranking, total_bytes: u64, w: Width) void {
     out.write("\n\x1b[1;34m");
     out.write(name);
     out.write("\x1b[00m\n");
 
-    var heap: [K]Slot = undefined;
-    const cnt = topK("value2", t, &heap); // 融合表: 按发送字节数排序
+    var rows = ranking;
     var n: u64 = 0;
-    for (heap[0..cnt]) |s| {
+    for (rows.sorted("value2")) |s| {
         out.field(slotKey(s), w.sw, w.sp);
         out.write(" ");
         var tb: [64]u8 = undefined;
@@ -783,7 +865,7 @@ fn printSent(out: *Out, name: []const u8, t: *const Table, total_bytes: u64, w: 
     out.write("项占比\n");
     out.field(tmp[0..pos], w.sw, w.sp);
     out.write(" ");
-    out.numW(t.count, 12);
+    out.numW(rows.count, 12);
     out.write(" ");
     out.pct(n, total_bytes);
     out.write("%\n\n");
@@ -791,10 +873,8 @@ fn printSent(out: *Out, name: []const u8, t: *const Table, total_bytes: u64, w: 
 
 fn printCode(out: *Out, code: u32, t: *const Table, total_lines: u64, w: Width) void {
     var total: u64 = 0;
-    for (t.arr) |s| {
-        if (s.key_ptr == null) continue;
-        total += s.value;
-    }
+    var it = t.iterator();
+    while (it.next()) |slot| total += slot.value;
     out.write("\n\x1b[1;34m状态码");
     out.u64d(code);
     out.write(",共");
@@ -803,10 +883,9 @@ fn printCode(out: *Out, code: u32, t: *const Table, total_lines: u64, w: Width) 
     out.pctMul100(total, total_lines);
     out.write("%\x1b[00m\n");
 
-    var heap: [K]Slot = undefined;
-    const cnt = topK("value", t, &heap);
+    var rows = Ranking.top(t);
     var n: u64 = 0;
-    for (heap[0..cnt]) |s| {
+    for (rows.sorted("value")) |s| {
         out.field(slotKey(s), w.tw, w.tp);
         out.write(" ");
         out.numW(s.value, 6);
@@ -833,74 +912,184 @@ fn printCode(out: *Out, code: u32, t: *const Table, total_lines: u64, w: Width) 
 
 // ==================== 合并 ====================
 
-const Task = struct { kind: u8, idx: u32 };
+const Result = struct {
+    rankings: []RequestRanking,
+    arenas: [SHARDS]KeyArena = @splat(.{}),
+    tables: [NTABLES]Table = @splat(.{}),
 
-fn mergeTask(ws: []*Workspace, kind: u8, idx: u32) void {
-    var maxi: usize = 0;
-    var maxc: usize = 0;
-    var total: usize = 0;
-    for (ws, 0..) |w, k| {
-        const t = tableAt(w, kind, idx);
-        if (t == null) continue;
-        total += t.?.count;
-        if (t.?.count > maxc) {
-            maxc = t.?.count;
-            maxi = k;
+    total_lines: u64 = 0,
+    total_bytes: u64 = 0,
+
+    requests: [SHARDS]Table = @splat(.{}),
+};
+
+const Merge = struct {
+    work: []Workspace,
+    result: *Result,
+    windowed: bool,
+    last: bool,
+    tasks: [NTABLES]usize = undefined,
+    len: usize = 0,
+    next: std.atomic.Value(usize) = .init(0),
+
+    fn worker(self: *Merge) void {
+        setWorkerQoS();
+        // 整文件只有一轮。每个线程复用一张临时表, 只保留分片的前 K 项。
+        var scratch = Table{};
+        defer scratch.deinit();
+        while (true) {
+            const k = self.next.fetchAdd(1, .monotonic);
+            if (k >= self.len + SHARDS) break;
+            if (k < self.len) {
+                self.mergeTable(self.tasks[k]);
+            } else {
+                const shard = k - self.len;
+                if (self.windowed) {
+                    self.mergeRequests(shard, &self.result.requests[shard]);
+                } else {
+                    if (scratch.count != 0) {
+                        @memset(scratch.arr, .{});
+                        @memset(scratch.used, 0);
+                        scratch.count = 0;
+                    }
+                    self.mergeRequests(shard, &scratch);
+                }
+            }
         }
     }
-    if (total == 0) return;
-    const dst = tableAt(ws[maxi], kind, idx).?;
-    dst.ensureCap(total);
-    for (ws, 0..) |w, k| {
-        if (k == maxi) continue;
-        const t = tableAt(w, kind, idx) orelse continue;
-        for (t.arr) |s| {
-            if (s.key_ptr == null) continue;
-            dst.insertSlot(s);
+
+    fn mergeRequests(self: *Merge, shard: usize, dst: *Table) void {
+        const arena = if (self.windowed) &self.result.arenas[shard] else null;
+        var total: usize = 0;
+        for (self.work) |*w| total += w.requests.shards[shard].items.len;
+        dst.ensureCap(dst.count + total);
+        for (self.work) |*w| {
+            const list = &w.requests.shards[shard];
+            for (list.items, 0..) |s, j| {
+                if (j + 8 < list.items.len) {
+                    const next = list.items[j + 8];
+                    @prefetch(&dst.arr[next.hcode & (dst.arr.len - 1)], .{ .rw = .write, .locality = 3, .cache = .data });
+                }
+                _ = dst.insert(slotKey(s), s.hcode, s.value, s.value2, arena);
+            }
+            list.clearRetainingCapacity();
+        }
+        // 即使最后一个窗口没有此分片的请求, 也要纳入前面窗口的结果。
+        if (self.last) self.result.rankings[shard].collect(dst);
+    }
+
+    fn mergeTable(self: *Merge, i: usize) void {
+        var total: usize = 0;
+        var largest = &self.work[0].tables[i];
+        for (self.work) |*w| {
+            const src = &w.tables[i];
+            total += src.count;
+            if (src.count > largest.count) largest = src;
+        }
+        if (total == 0) return;
+        const dst = &self.result.tables[i];
+        dst.* = largest.*;
+        largest.* = .{};
+        dst.ensureCap(total);
+        for (self.work) |*w| {
+            const src = &w.tables[i];
+            if (src == largest) continue;
+            var it = src.iterator();
+            while (it.next()) |s| {
+                _ = dst.insert(slotKey(s.*), s.hcode, s.value, s.value2, null);
+            }
         }
     }
-}
+};
 
-fn mergeWorker(ws: []*Workspace, tasks: []const Task, tid: usize, nthreads: usize) void {
-    for (tasks, 0..) |t, k| {
-        if (k % nthreads == tid) mergeTask(ws, t.kind, t.idx);
+fn mergeWindow(work: []Workspace, result: *Result, windowed: bool, last: bool) void {
+    var merge: Merge = .{ .work = work, .result = result, .windowed = windowed, .last = last };
+    if (last) {
+        for (work) |*w| {
+            result.total_lines += w.total_lines;
+            result.total_bytes += w.total_bytes;
+        }
+        for (0..NTABLES) |i| {
+            for (work) |*w| {
+                if (w.tables[i].count == 0) continue;
+                merge.tasks[merge.len] = i;
+                merge.len += 1;
+                break;
+            }
+        }
     }
+    var threads: [MAX_THREADS]std.Thread = undefined;
+    var spawned: usize = 0;
+    while (spawned + 1 < work.len) : (spawned += 1) {
+        threads[spawned] = std.Thread.spawn(.{}, Merge.worker, .{&merge}) catch break;
+    }
+    merge.worker();
+    for (threads[0..spawned]) |t| t.join();
 }
 
 // ==================== 主流程 ====================
 
-const Result = struct {
-    tables: [NFIELDS]Table = undefined,
-    bad: [1000]?Table = .{null} ** 1000,
-    total_lines: u64 = 0,
-    total_bytes: u64 = 0,
+const MAX_THREADS = 16;
 
-    fn init() Result {
-        var r: Result = .{};
-        for (&r.tables) |*t| t.* = Table.init(64);
-        return r;
+// macOS 在性能核与能效核之间调度本次前台分析任务。
+fn setWorkerQoS() void {
+    if (builtin.os.tag == .macos) _ = std.c.pthread_set_qos_class_self_np(.USER_INITIATED, 0);
+}
+
+const ParseQueue = struct {
+    data: []const u8,
+    windowed: bool,
+    next: std.atomic.Value(usize) = .init(0),
+    const chunk = 2 * 1024 * 1024;
+
+    // 每个分界点只向后查找, 两侧线程得到相同的完整行边界。
+    fn boundary(self: *ParseQueue, offset: usize) usize {
+        if (offset == 0) return 0;
+        if (offset >= self.data.len) return self.data.len;
+        const nl = std.mem.findScalarPos(u8, self.data, offset - 1, '\n') orelse return self.data.len;
+        return nl + 1;
+    }
+
+    fn worker(self: *ParseQueue, w: *Workspace) void {
+        setWorkerQoS();
+        const arena = if (self.windowed) &w.arena else null;
+        defer w.flushDefaults();
+        if (w.requests.cache.len == 0) w.requests.cache = Table.zeroSlots(8192);
+        defer w.requests.flush();
+        while (true) {
+            const offset = self.next.fetchAdd(chunk, .monotonic);
+            if (offset >= self.data.len) break;
+            // 映射区按块预取, 让各线程分摊缺页开销。管道缓冲区不需要预取。
+            if (builtin.os.tag == .macos and !self.windowed) {
+                const addr = self.data.ptr + offset;
+                if (@intFromPtr(addr) % std.heap.page_size_min == 0)
+                    _ = std.c.madvise(@ptrCast(@alignCast(@constCast(addr))), @min(chunk, self.data.len - offset), std.c.MADV.WILLNEED);
+            }
+            const start = self.boundary(offset);
+            const end = self.boundary(offset + chunk);
+            processSpan(w, self.data[start..end], arena);
+        }
     }
 };
 
-fn splitSpans(buf: []const u8, n: usize) []Span {
-    const spans = ca.alloc(Span, n) catch unreachable;
-    const total = buf.len;
-    var start: usize = 0;
-    for (0..n) |k| {
-        var target = if (k == n - 1) total else total * (k + 1) / n;
-        if (target > total) target = total;
-        var e = target;
-        if (e > start) {
-            while (e < total and buf[e] != '\n') e += 1;
-            if (e < total) e += 1; // 包含换行符
-        } else {
-            e = start;
+fn parseChunk(work: []Workspace, buf: []const u8, windowed: bool) void {
+    if (buf.len == 0) return;
+    var queue: ParseQueue = .{ .data = buf, .windowed = windowed };
+    var threads: [MAX_THREADS]std.Thread = undefined;
+    var spawned: usize = 0;
+    // 预留分片容量仅用于减少扩容, 实际请求数没有上限。
+    for (work) |*w| {
+        if (buf.len / work.len >= 1024 * 1024) {
+            for (&w.requests.shards) |*list| list.ensureTotalCapacity(ca, buf.len / work.len / (SHARDS * 1024)) catch @panic("out of memory");
         }
-        spans[k] = .{ .start = start, .end = e };
-        start = e;
     }
-    spans[n - 1].end = total;
-    return spans;
+    const workers = @min(work.len, (buf.len + ParseQueue.chunk - 1) / ParseQueue.chunk);
+    for (work[1..workers]) |*w| {
+        threads[spawned] = std.Thread.spawn(.{}, ParseQueue.worker, .{ &queue, w }) catch break;
+        spawned += 1;
+    }
+    queue.worker(&work[0]);
+    for (threads[0..spawned]) |t| t.join();
 }
 
 // 异步预读文件区间 (不阻塞): Linux 用 posix_fadvise, macOS 用 fcntl(F_RDADVISE)
@@ -934,87 +1123,71 @@ fn fileSize(fd: c_int) !u64 {
     return @intCast(sz);
 }
 
-// 映射 fd 的 [0, size) 区间, 并保证末尾至少 64 字节零填充 (哈希读取越界安全)
-// 大文件只占用虚拟地址空间, 物理页由内核按需加载/回收
-fn mapInput(fd: c_int, size: usize) ![]u8 {
-    const ps = std.heap.page_size_min;
-    const map_len = ((size + 64 + ps - 1) / ps) * ps;
-    if (map_len == 0) {
-        // 空输入: 返回一段零内存
-        const buf = ca.alloc(u8, 64) catch unreachable;
-        @memset(buf, 0);
-        return buf;
+// 管道使用双缓冲。读取下一批数据时, 工作线程正在解析当前批次。
+// 未换行的尾部留给下一批。超长行单独扩容, 文件末尾不要求换行。
+const StdinBlock = struct {
+    buf: std.ArrayList(u8) = .empty,
+    end: usize = 0,
+    eof: bool = false,
+    const block_size = 32 * 1024 * 1024;
+
+    fn fill(self: *StdinBlock) void {
+        while (true) {
+            const target = @max(block_size, self.buf.items.len + 1);
+            self.buf.ensureTotalCapacityPrecise(ca, target) catch @panic("out of memory");
+            while (self.buf.items.len < self.buf.capacity) {
+                const n = sysRead(0, self.buf.unusedCapacitySlice());
+                if (n == 0) {
+                    self.end = self.buf.items.len;
+                    self.eof = true;
+                    return;
+                }
+                self.buf.items.len += n;
+            }
+            if (std.mem.findScalarLast(u8, self.buf.items, '\n')) |nl| {
+                self.end = nl + 1;
+                return;
+            }
+            self.buf.ensureTotalCapacity(ca, self.buf.capacity * 2) catch @panic("out of memory");
+        }
     }
-    const m = std.posix.mmap(null, map_len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0) catch {
-        // mmap 失败时仅对小文件回退到堆读取, 避免大文件 OOM
-        if (size > 2 * 1024 * 1024 * 1024) return error.UnsupportedMmap;
-        const buf = ca.alloc(u8, size + 64) catch return error.OutOfMemory;
+};
+
+fn readStdin(work: []Workspace, result: *Result) void {
+    var blocks = [_]StdinBlock{ .{}, .{} };
+    defer for (&blocks) |*b| b.buf.deinit(ca);
+    var current = &blocks[0];
+    var next = &blocks[1];
+    current.fill();
+    while (true) {
+        var reader: ?std.Thread = null;
+        if (!current.eof) {
+            next.buf.clearRetainingCapacity();
+            next.buf.appendSlice(ca, current.buf.items[current.end..]) catch @panic("out of memory");
+            reader = std.Thread.spawn(.{}, StdinBlock.fill, .{next}) catch null;
+        }
+        parseChunk(work, current.buf.items[0..current.end], true);
+        mergeWindow(work, result, true, current.eof);
+        if (current.eof) return;
+        if (reader) |t| t.join() else next.fill();
+        std.mem.swap(*StdinBlock, &current, &next);
+    }
+}
+
+fn mapInput(fd: c_int, size: usize) ![]const u8 {
+    if (size == 0) return &.{};
+    const m = std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0) catch {
+        const buf = try ca.alloc(u8, size);
         var off: usize = 0;
         while (off < size) {
-            const n = sysRead(fd, buf[off..size]);
+            const n = sysRead(fd, buf[off..]);
             if (n == 0) break;
             off += n;
         }
-        @memset(buf[off .. off + 64], 0);
-        return buf[0 .. off + 64];
+        return buf[0..off];
     };
-    // 顺序只读: 提示内核已读页可立即回收, 6G+ 文件也不会撑爆物理内存
-    std.posix.madvise(m.ptr, map_len, std.posix.MADV.SEQUENTIAL) catch {};
-    return m[0 .. size + 64];
-}
 
-// 把 stdin 流式写入一个立即删除的临时文件 (匿名 inode), 返回其 fd
-// 目录优先级: TMPDIR/TMP → /var/tmp → /tmp
-// 优先 /var/tmp: Linux 上 /tmp 常被挂成 tmpfs(内存), 转存数 GB 日志会撑爆内存/ENOSPC
-fn spoolStdin() !c_int {
-    var dirs: [4][]const u8 = undefined;
-    var nd: usize = 0;
-    const env_names = [_][*:0]const u8{ "TMPDIR", "TMP" };
-    for (env_names) |v| {
-        if (std.c.getenv(v)) |val| {
-            const s = std.mem.span(val);
-            if (s.len > 0) {
-                dirs[nd] = s;
-                nd += 1;
-            }
-        }
-    }
-    dirs[nd] = "/var/tmp";
-    nd += 1;
-    dirs[nd] = "/tmp";
-    nd += 1;
-
-    var path_buf: [320]u8 = undefined;
-    var name_buf: [32]u8 = undefined;
-    var seed: u64 = @intFromPtr(&path_buf) ^ 0x9E3779B97F4A7C15;
-    // 逐个目录尝试; 同一目录内换随机名重试(防并发冲突)
-    for (dirs[0..nd]) |dir| {
-        var attempt: u32 = 0;
-        while (attempt < 64) : (attempt += 1) {
-            seed = seed *% 6364136223846793005 +% 1442695040888963407;
-            const name = std.fmt.bufPrint(&name_buf, "{x}", .{seed}) catch break;
-            const plen = std.fmt.bufPrint(&path_buf, "{s}/ngx_zig.{s}", .{ dir, name }) catch break;
-            path_buf[plen.len] = 0;
-            const path: [*:0]const u8 = @ptrCast(path_buf[0..plen.len :0].ptr);
-            const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true }, @as(c_uint, 0o600));
-            if (fd < 0) continue; // 目录不可用或名字冲突, 重试/换目录
-            // 立即删除: 映射建立后仍有效, 进程退出自动归还磁盘空间
-            _ = std.c.unlink(path);
-            var tmp: [1 << 20]u8 = undefined;
-            while (true) {
-                const n = sysRead(0, &tmp);
-                if (n == 0) break;
-                var off: usize = 0;
-                while (off < n) {
-                    const w = std.c.write(fd, tmp[off..].ptr, n - off);
-                    if (w <= 0) return error.WriteFailed;
-                    off += @intCast(w);
-                }
-            }
-            return fd;
-        }
-    }
-    return error.TmpFileBusy;
+    return m;
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {
@@ -1022,59 +1195,56 @@ pub fn main(init: std.process.Init.Minimal) !void {
     _ = args.next();
     const path = args.next();
 
-    // ---------- 读取输入 ----------
-    // 统一以 mmap 方式获取数据: 无论文件多大(6G+)都只占用虚拟地址空间,
-    // 物理页按需缺页、用完即被内核回收, 不会 OOM
-    var fd: c_int = -1;
-    var size: u64 = 0;
-    if (path) |p| {
-        fd = std.c.open(p.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
-        if (fd < 0) {
-            sysWrite(STDERR, "cannot open file: ");
-            sysWrite(STDERR, p);
-            sysWrite(STDERR, "\n");
-            return;
-        }
-        size = fileSize(fd) catch {
-            sysWrite(STDERR, "cannot stat file\n");
-            _ = std.c.close(fd);
-            return;
-        };
-    } else {
-        // stdin: 流式转存到匿名临时文件, 再按窗口映射, 避免大数据撑爆堆内存
-        fd = spoolStdin() catch {
-            sysWrite(STDERR, "cannot create tmpfile for stdin\n");
-            return;
-        };
-        size = fileSize(fd) catch {
-            sysWrite(STDERR, "cannot stat tmpfile\n");
-            return;
-        };
+    const fd = if (path) |p| std.c.open(p.ptr, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0)) else 0;
+    if (fd < 0) {
+        sysWrite(STDERR, "cannot open file: ");
+        sysWrite(STDERR, path.?);
+        sysWrite(STDERR, "\n");
+        return;
     }
+    defer if (path != null) {
+        _ = std.c.close(fd);
+    };
 
-    var result = Result.init();
-    var total_lines: u64 = 0;
-    var total_bytes: u64 = 0;
+    // 从文件重定向的 stdin 也可直接映射。已经读过部分数据时从当前偏移继续。
+    const size: ?u64 = if (path != null) fileSize(fd) catch {
+        sysWrite(STDERR, "cannot stat file\n");
+        return;
+    } else if (std.c.lseek(fd, 0, 1) == 0) blk: {
+        const n = fileSize(fd) catch break :blk null;
+        break :blk if (n > 0) n else null;
+    } else null;
 
-    if (size <= WINDOW_THRESHOLD) {
-        // 整文件 mmap 快速路径
-        const data = mapInput(fd, size) catch |err| {
-            if (err == error.UnsupportedMmap) {
-                sysWrite(STDERR, "mmap unsupported for this file, use a regular file\n");
-            } else {
+    var result = Result{ .rankings = try ca.alloc(RequestRanking, SHARDS) };
+    for (result.rankings) |*r| r.* = .{};
+    const nthreads = if (size != null and size.? <= ParseQueue.chunk)
+        1
+    else
+        std.math.clamp(std.Thread.getCpuCount() catch 1, 1, MAX_THREADS);
+    const work = try ca.alloc(Workspace, nthreads);
+    for (work) |*w| w.* = .{};
+
+    if (size) |len| {
+        if (len <= WINDOW_THRESHOLD) {
+            const data = mapInput(fd, len) catch {
                 sysWrite(STDERR, "mmap failed\n");
-            }
-            _ = std.c.close(fd);
-            return;
-        };
-        _ = std.c.close(fd);
-        parseWhole(data, &result, &total_lines, &total_bytes);
+                return;
+            };
+            parseChunk(work, data, false);
+            mergeWindow(work, &result, false, true);
+        } else {
+            runWindowed(fd, len, work, &result) catch {
+                sysWrite(STDERR, "mmap failed\n");
+                return;
+            };
+        }
+        if (path == null) _ = std.c.lseek(fd, 0, 2);
     } else {
-        // 窗口式 mmap: 超大文件每次只驻留一个窗口, 解析完立即归还物理页
-        runWindowed(fd, size, &result, &total_lines, &total_bytes);
-        _ = std.c.close(fd);
+        readStdin(work, &result);
     }
 
+    const total_lines = result.total_lines;
+    const total_bytes = result.total_bytes;
     // ---------- 输出 ----------
     var out = Out{};
     const col = getTerminalWidth();
@@ -1094,17 +1264,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     if (total_lines > 0) {
-        printStat(&out, "来访IP统计", &result.tables[F_REMOTE_ADDR], total_lines, w);
-        printStat(&out, "用户统计", &result.tables[F_REMOTE_USER], total_lines, w);
-        printStat(&out, "代理IP统计", &result.tables[F_XFF], total_lines, w);
-        printStat(&out, "HTTP请求统计", &result.tables[F_REQUEST], total_lines, w);
-        printStat(&out, "User-Agent统计", &result.tables[F_UA], total_lines, w);
-        printStat(&out, "HTTP REFERER 统计", &result.tables[F_REFERER], total_lines, w);
-        printStat(&out, "请求时间统计", &result.tables[F_TIME_LOCAL], total_lines, w);
-        printStat(&out, "HTTP响应状态统计", &result.tables[F_STATUS], total_lines, w);
-        printSent(&out, "HTTP流量占比统计", &result.tables[F_REQUEST], total_bytes, w);
-        for (0..1000) |c| {
-            if (result.bad[c]) |*t| printCode(&out, @intCast(c), t, total_lines, w);
+        const top = RequestRanking.combine(result.rankings);
+        printStat(&out, "来访IP统计", Ranking.top(&result.tables[F_REMOTE_ADDR]), total_lines, w);
+        printStat(&out, "用户统计", Ranking.top(&result.tables[F_REMOTE_USER]), total_lines, w);
+        printStat(&out, "代理IP统计", Ranking.top(&result.tables[F_XFF]), total_lines, w);
+        printStat(&out, "HTTP请求统计", top.hits, total_lines, w);
+        printStat(&out, "User-Agent统计", Ranking.top(&result.tables[F_UA]), total_lines, w);
+        printStat(&out, "HTTP REFERER 统计", Ranking.top(&result.tables[F_REFERER]), total_lines, w);
+        printStat(&out, "请求时间统计", Ranking.top(&result.tables[F_TIME_LOCAL]), total_lines, w);
+        printStat(&out, "HTTP响应状态统计", Ranking.top(&result.tables[F_STATUS]), total_lines, w);
+        printSent(&out, "HTTP流量占比统计", top.bytes, total_bytes, w);
+        for (0..NSTATUS) |c| {
+            if (result.tables[NFIELDS + c].count > 0) printCode(&out, @intCast(c), &result.tables[NFIELDS + c], total_lines, w);
         }
     }
     out.flush();
@@ -1116,210 +1287,119 @@ const WINDOW_THRESHOLD: u64 = 1 * 1024 * 1024 * 1024; // 超过 1G 走窗口模�
 const WINDOW_SIZE: usize = 512 * 1024 * 1024; // 每窗口 512MB
 const MAXLINE: usize = 16 * 1024 * 1024; // 单行最大容忍长度
 
-// 整文件快速路径: 一次性 mmap, 多线程并行解析 + 并行合并
-fn parseWhole(data: []const u8, result: *Result, total_lines: *u64, total_bytes: *u64) void {
-    var nthreads: usize = 1;
-    if (data.len > 2 * 1024 * 1024) {
-        nthreads = std.Thread.getCpuCount() catch 1;
-        if (nthreads < 1) nthreads = 1;
-        if (nthreads > 16) nthreads = 16;
-    }
-    const parse_len = if (data.len >= 64) data.len - 64 else 0;
-
-    if (nthreads == 1) {
-        var ws = Workspace.init(data, .{ .start = 0, .end = parse_len });
-        processSpan(&ws);
-        result.tables = ws.tables;
-        result.bad = ws.bad;
-        total_lines.* = ws.total_lines;
-        total_bytes.* = ws.total_bytes;
-    } else {
-        const spans = splitSpans(data[0..parse_len], nthreads);
-        const workspaces = ca.alloc(Workspace, nthreads) catch unreachable;
-        for (0..nthreads) |k| {
-            workspaces[k] = Workspace.init(data, spans[k]);
-        }
-        const ws_ptrs = ca.alloc(*Workspace, nthreads) catch unreachable;
-        for (0..nthreads) |k| ws_ptrs[k] = &workspaces[k];
-
-        var threads = ca.alloc(std.Thread, nthreads) catch unreachable;
-        var spawned: usize = 0;
-        while (spawned < nthreads) {
-            threads[spawned] = std.Thread.spawn(.{}, processSpan, .{&workspaces[spawned]}) catch {
-                // 线程创建失败则由本线程直接解析剩余部分
-                for (spawned..nthreads) |i| processSpan(&workspaces[i]);
-                break;
-            };
-            spawned += 1;
-        }
-        for (0..spawned) |k| threads[k].join();
-
-        finalMerge(ws_ptrs, nthreads, result, total_lines, total_bytes);
-    }
-}
-
-// 窗口式处理: 每次只映射 WINDOW_SIZE 字节, 解析完立即 MADV_DONTNEED 归还物理页
-// 内存占用恒定 (一个窗口 + 结果表), 不随文件大小增长, 6G+ 也不会 OOM
-fn runWindowed(fd: c_int, size: u64, result: *Result, total_lines: *u64, total_bytes: *u64) void {
-    const ps = std.heap.page_size_min;
-    var nthreads: usize = std.Thread.getCpuCount() catch 1;
-    if (nthreads < 1) nthreads = 1;
-    if (nthreads > 16) nthreads = 16;
-
-    // 工作区表跨窗口累积, 全程只扩容一次; key 在解析时即 intern 到持久化 arena
-    const workspaces = ca.alloc(Workspace, nthreads) catch unreachable;
-    for (0..nthreads) |k| {
-        workspaces[k] = Workspace.init(&.{}, .{ .start = 0, .end = 0 });
-        workspaces[k].intern_mode = true;
-    }
-    const ws_ptrs = ca.alloc(*Workspace, nthreads) catch unreachable;
-    for (0..nthreads) |k| ws_ptrs[k] = &workspaces[k];
-    const threads = ca.alloc(std.Thread, nthreads) catch unreachable;
-
+fn runWindowed(fd: c_int, size: u64, work: []Workspace, result: *Result) !void {
+    const ps = std.heap.pageSize();
     var pos: u64 = 0;
     while (pos < size) {
-        const map_start: u64 = (pos / ps) * ps;
-        const remain: u64 = size - map_start;
-        // 本窗口映射覆盖的逻辑字节 (不含尾部 64 零填充)
-        const want: u64 = if (remain > WINDOW_SIZE + MAXLINE) WINDOW_SIZE + MAXLINE else remain;
-        const map_len: usize = @intCast(((want + 64 + ps - 1) / ps) * ps);
-        const m = std.posix.mmap(null, map_len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, @intCast(map_start)) catch unreachable;
-        const data = m[0 .. @intCast(want + 64)];
+        const map_start = pos / ps * ps;
+        const len: usize = @intCast(@min(size - map_start, WINDOW_SIZE + MAXLINE));
+        const m = try std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, @intCast(map_start));
+        defer std.posix.munmap(m);
 
-        // 异步预读下一窗口: 让磁盘 I/O 与本次解析重叠 (缓存命中时是零成本空操作)
-        const next_off = map_start + want;
-        if (next_off < size) {
-            adviseReadahead(fd, next_off, @min(size - next_off, WINDOW_SIZE + MAXLINE));
+        var end = len;
+        if (map_start + len < size) {
+            const next = map_start + len;
+            adviseReadahead(fd, next, @min(size - next, WINDOW_SIZE + MAXLINE));
+            if (std.mem.findScalarPos(u8, m, WINDOW_SIZE, '\n')) |nl| end = nl + 1;
         }
 
-        // 在行边界处截断, 保证不切分日志行 (超长行强制截断)
-        var logical_end: u64 = want;
-        if (want > WINDOW_SIZE and map_start + want < size) {
-            if (std.mem.findScalarPos(u8, data, WINDOW_SIZE, '\n')) |nl| {
-                logical_end = nl + 1;
-            }
-        }
-        const le: usize = @intCast(logical_end);
-        // 跳过上一窗口已解析的页对齐重叠片段: pos 必在行边界, 从 pos 起解析既不漏行也不重解析
-        const start_off: usize = @intCast(pos - map_start);
-        const body = data[start_off..];
-        const blen: usize = le - start_off;
-
-        // 多线程并行解析本窗口 (工作区表持续累积, 不重置)
-        const spans = splitSpans(body[0..blen], nthreads);
-        for (0..nthreads) |k| {
-            workspaces[k].buf = body;
-            workspaces[k].span = spans[k];
-        }
-        var spawned: usize = 0;
-        while (spawned < nthreads) {
-            threads[spawned] = std.Thread.spawn(.{}, processSpan, .{&workspaces[spawned]}) catch {
-                for (spawned..nthreads) |i| processSpan(&workspaces[i]);
-                break;
-            };
-            spawned += 1;
-        }
-        for (0..spawned) |k| threads[k].join();
-
-        // 立即解除本窗口映射: 物理页彻底释放, 内存占用恒定, 不随文件大小增长
-        // (key 已全部 intern 到各工作区的持久化 arena, 不会成为悬空指针)
-        std.posix.munmap(m);
-
-        pos = map_start + logical_end;
-    }
-
-    // 全部窗口解析完毕, 最终一次性合并
-    finalMerge(ws_ptrs, nthreads, result, total_lines, total_bytes);
-}
-
-// 各工作区表合并进结果: 整文件路径与窗口路径共用
-fn finalMerge(ws_ptrs: []*Workspace, nthreads: usize, result: *Result, total_lines: *u64, total_bytes: *u64) void {
-    // 收集需要合并的任务
-    var tasks = std.ArrayList(Task).empty;
-    for (0..NFIELDS) |fi| tasks.append(ca, .{ .kind = 0, .idx = @intCast(fi) }) catch unreachable;
-    var active = [_]bool{false} ** 1000;
-    for (ws_ptrs[0..nthreads]) |w| {
-        for (w.bad, 0..) |b, c| if (b != null) {
-            active[c] = true;
-        };
-    }
-    for (0..1000) |c| if (active[c]) tasks.append(ca, .{ .kind = 1, .idx = @intCast(c) }) catch unreachable;
-
-    // 并行合并
-    const nt2 = if (tasks.items.len < nthreads) tasks.items.len else nthreads;
-    if (nt2 > 1) {
-        var mthreads = ca.alloc(std.Thread, nt2) catch unreachable;
-        var mspawned: usize = 0;
-        while (mspawned < nt2) {
-            mthreads[mspawned] = std.Thread.spawn(.{}, mergeWorker, .{ ws_ptrs, tasks.items, mspawned, nt2 }) catch {
-                for (mspawned..nt2) |i| mergeWorker(ws_ptrs, tasks.items, i, nt2);
-                break;
-            };
-            mspawned += 1;
-        }
-        for (0..mspawned) |k| mthreads[k].join();
-    } else {
-        for (tasks.items) |t| mergeTask(ws_ptrs, t.kind, t.idx);
-    }
-
-    // 汇总结果
-    for (ws_ptrs[0..nthreads]) |w| {
-        total_lines.* += w.total_lines;
-        total_bytes.* += w.total_bytes;
-    }
-    for (tasks.items) |t| {
-        var maxi: usize = 0;
-        var maxc: usize = 0;
-        for (ws_ptrs[0..nthreads], 0..) |w, k| {
-            const tb = tableAt(w, t.kind, t.idx) orelse continue;
-            if (tb.count > maxc) {
-                maxc = tb.count;
-                maxi = k;
-            }
-        }
-        if (t.kind == 0) {
-            result.tables[t.idx] = ws_ptrs[maxi].tables[t.idx];
-        } else {
-            result.bad[t.idx] = ws_ptrs[maxi].bad[t.idx];
-        }
+        // 跳过页对齐带来的重叠, 由当前窗口处理分界线上的完整日志行。
+        parseChunk(work, m[pos - map_start .. end], true);
+        pos = map_start + end;
+        mergeWindow(work, result, true, pos == size);
     }
 }
 
-// 持久化 key 存储: 分块分配, 永不 realloc, 已返回的指针终身有效
+// 为每个工作线程和请求分片单独保存跨窗口使用的键。
 const KeyArena = struct {
-    chunks: std.ArrayList([]u8) = .empty,
-    cur: []u8 = &.{},
-    off: usize = 0,
-    next_chunk: usize = 1 * 1024 * 1024, // 首块 1MB, 每次翻倍 (上限 64MB)
-    const max_chunk: usize = 64 * 1024 * 1024;
+    arena: std.heap.ArenaAllocator = .init(ca),
 
-    fn intern(self: *KeyArena, key: []const u8) [*]const u8 {
-        if (self.off + key.len > self.cur.len) {
-            const need: usize = if (key.len >= self.next_chunk) key.len + 4096 else self.next_chunk;
-            self.cur = ca.alloc(u8, need) catch unreachable;
-            self.off = 0;
-            self.chunks.append(ca, self.cur) catch unreachable;
-            if (self.next_chunk < max_chunk) {
-                self.next_chunk = if (self.next_chunk * 2 > max_chunk) max_chunk else self.next_chunk * 2;
-            }
-        }
-        const dst = self.cur[self.off .. self.off + key.len];
-        @memcpy(dst, key);
-        self.off += key.len;
-        return dst.ptr;
+    noinline fn intern(self: *KeyArena, key: []const u8) [*]const u8 {
+        const saved = self.arena.allocator().dupe(u8, key) catch @panic("out of memory");
+        return saved.ptr;
     }
 };
 
-// 释放工作区的哈希槽位数组 (每窗口结束后调用, 内存不随窗口数累积)
-fn freeWorkspaceSlots(w: *Workspace) void {
-    for (&w.tables) |*t| {
-        if (t.arr.len > 0) ca.free(t.arr);
-        t.* = .{};
+test "SIMD delimiter scan finds the first quote or newline without reading past the slice" {
+    var buf: [197]u8 = @splat('x');
+    for (0..buf.len) |i| {
+        buf[i] = '"';
+        try std.testing.expectEqual(i, findEnd(&buf, 0, true));
+        try std.testing.expectEqual(buf.len, findEnd(&buf, 0, false));
+        buf[i] = '\n';
+        try std.testing.expectEqual(i, findEnd(&buf, 0, false));
+        try std.testing.expectEqual(i, findEnd(&buf, 0, true));
+        buf[i] = 'x';
     }
-    for (&w.bad) |*bt| {
-        if (bt.*) |*t| {
-            if (t.arr.len > 0) ca.free(t.arr);
-            bt.* = null;
-        }
+}
+
+test "fast parser agrees with generic parser including at truncated row boundaries" {
+    @setEvalBranchQuota(5000);
+    const line = "127.0.0.1 - - [01/Jan/2025:12:13:14 +0800] \"GET /abc HTTP/1.1\" 403 32768 \"https://example.org\" \"test agent\" \"-\"";
+    var fast: Fields = undefined;
+    var generic: Fields = undefined;
+    const data = line ++ " extra\r\n" ++ line;
+    const n = parseCommon(data, &fast) orelse return error.ExpectedFastPath;
+    try std.testing.expectEqual(line.len + 7, n);
+    try std.testing.expect(parseLine(data[0..n], &generic));
+    inline for (.{ "remote_addr", "remote_user", "time_local", "request_line", "status_code", "referer", "ua", "xff" }) |name| {
+        try std.testing.expectEqualStrings(@field(generic, name), @field(fast, name));
     }
+    try std.testing.expectEqual(generic.body_bytes, fast.body_bytes);
+    var broken = data.*;
+    for (0..line.len) |i| {
+        broken[i] = '\n';
+        try std.testing.expect(parseCommon(&broken, &fast) == null);
+        broken[i] = line[i];
+    }
+    try std.testing.expectEqual(line.len, parseCommon(line, &fast).?);
+    try std.testing.expect(parseLine("2001:db8::1   -  alice [x] \"\" 404 - \"\" \"agent\" \"proxy\"", &generic));
+    try std.testing.expectEqualStrings("alice", generic.remote_user);
+    try std.testing.expectEqual(0, generic.body_bytes);
+}
+
+test "request cache collisions retain both keys and both rankings" {
+    var requests = Requests{ .cache = Table.zeroSlots(1) };
+    defer ca.free(requests.cache);
+    defer for (&requests.shards) |*list| list.deinit(ca);
+    // 强制让两个等长请求的哈希完全相同。
+    requests.record("/a", 7, 1);
+    requests.record("/b", 7, 60);
+    requests.record("/a", 7, 3);
+    requests.flush();
+    var table = Table{};
+    defer table.deinit();
+    table.ensureCap(3);
+    for (requests.shards[0].items) |s| {
+        _ = table.insert(slotKey(s), s.hcode, s.value, s.value2, null);
+    }
+    var top = RequestRanking{};
+    top.collect(&table);
+    try std.testing.expectEqual(2, top.hits.count);
+    const hits = top.hits.sorted("value");
+    const bytes = top.bytes.sorted("value2");
+    try std.testing.expectEqualStrings("/a", slotKey(hits[0]));
+    try std.testing.expectEqual(2, hits[0].value);
+    try std.testing.expectEqual(4, hits[0].value2);
+    try std.testing.expectEqualStrings("/b", slotKey(bytes[0]));
+    try std.testing.expectEqual(60, bytes[0].value2);
+}
+
+test "window keys survive buffer reuse and table growth" {
+    var arena = KeyArena{};
+    defer arena.arena.deinit();
+    var t = Table{};
+    defer t.deinit();
+    var buf: [16]u8 = undefined;
+    for (0..500) |i| {
+        const s = try std.fmt.bufPrint(&buf, "/{d}", .{i});
+        _ = t.put(s, hashKey(s), &arena);
+    }
+    @memset(&buf, 'x');
+    const slot = t.put("/0", hashKey("/0"), &arena);
+    try std.testing.expectEqual(2, slot.value);
+    try std.testing.expectEqual(500, t.count);
+    var top = Ranking.top(&t);
+    try std.testing.expectEqual(K, top.size);
+    try std.testing.expectEqualStrings("/0", slotKey(top.sorted("value")[0]));
 }
